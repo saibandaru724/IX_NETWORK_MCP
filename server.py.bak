@@ -1,0 +1,794 @@
+#!/usr/bin/env python3
+"""
+IxNetwork MCP Server — exposes IxNetwork operations as MCP tools.
+Uses stdio transport for VS Code integration.
+"""
+
+import asyncio
+import json
+import logging
+import os
+import sys
+from functools import partial
+from typing import Optional
+
+from mcp.server.fastmcp import FastMCP
+from ixnet_client import IxNetClient
+
+# ---------------------------------------------------------------------------
+# Logging — write to file only, keep stderr clean for stdio transport
+# ---------------------------------------------------------------------------
+_log_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcp_server.log")
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO"),
+    format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
+    handlers=[logging.FileHandler(_log_file, mode="a")],
+)
+logger = logging.getLogger("ixnetwork_mcp")
+
+# Redirect stderr to log file so nothing leaks to the MCP stdio channel
+sys.stderr = open(_log_file, "a")
+
+# ---------------------------------------------------------------------------
+# MCP Server & shared client
+# ---------------------------------------------------------------------------
+mcp = FastMCP(
+    "ixnetwork",
+    instructions=(
+        "IxNetwork MCP Server — control Keysight IxNetwork traffic generators. "
+        "Connect first with 'connect_ixnetwork', then load configs, assign ports, "
+        "create traffic, and collect statistics."
+    ),
+)
+client = IxNetClient()
+
+
+def _json(obj) -> str:
+    return json.dumps(obj, indent=2, default=str)
+
+
+async def _run_blocking(func, *args, **kwargs):
+    """Run a blocking IxNetwork API call in a thread to avoid freezing the async event loop."""
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(None, partial(func, *args, **kwargs))
+
+
+# ===========================================================================
+# Session Tools
+# ===========================================================================
+
+@mcp.tool()
+async def connect_ixnetwork(
+    host: Optional[str] = None,
+    port: Optional[int] = None,
+    version: Optional[str] = None,
+) -> str:
+    """Connect to an IxNetwork API server."""
+    try:
+        return await _run_blocking(client.connect, host=host, port=port, version=version)
+    except Exception as e:
+        return f"ERROR connecting: {e}"
+
+
+@mcp.tool()
+async def disconnect_ixnetwork() -> str:
+    """Disconnect from the current IxNetwork session."""
+    try:
+        return await _run_blocking(client.disconnect)
+    except Exception as e:
+        return f"ERROR disconnecting: {e}"
+
+
+@mcp.tool()
+async def get_session_info() -> str:
+    """Get current IxNetwork session info."""
+    try:
+        return _json(await _run_blocking(client.get_session_info))
+    except Exception as e:
+        return f"ERROR: {e}"
+
+
+# ===========================================================================
+# Config Tools
+# ===========================================================================
+
+@mcp.tool()
+async def load_config(config_path: str) -> str:
+    """Load an IxNetwork .ixncfg configuration file."""
+    try:
+        return await _run_blocking(client.load_config, config_path)
+    except Exception as e:
+        return f"ERROR loading config: {e}"
+
+
+@mcp.tool()
+async def save_config(config_path: str) -> str:
+    """Save the current IxNetwork configuration to a .ixncfg file."""
+    try:
+        return await _run_blocking(client.save_config, config_path)
+    except Exception as e:
+        return f"ERROR saving config: {e}"
+
+
+# ===========================================================================
+# Port Tools
+# ===========================================================================
+
+@mcp.tool()
+async def assign_ports(chassis_ip: str, port_list: list[str], force: bool = True) -> str:
+    """Assign physical Ixia chassis ports to virtual ports. port_list example: ['7/8', '10/16']."""
+    try:
+        return await _run_blocking(client.assign_ports, chassis_ip, port_list, force=force)
+    except Exception as e:
+        return f"ERROR assigning ports: {e}"
+
+
+@mcp.tool()
+async def get_vports() -> str:
+    """List all virtual ports and their state."""
+    try:
+        return _json(await _run_blocking(client.get_vports))
+    except Exception as e:
+        return f"ERROR: {e}"
+
+
+# ===========================================================================
+# Topology Tools
+# ===========================================================================
+
+@mcp.tool()
+async def get_topologies() -> str:
+    """List all topologies, their vports, and device groups."""
+    try:
+        return _json(await _run_blocking(client.get_topologies))
+    except Exception as e:
+        return f"ERROR: {e}"
+
+
+@mcp.tool()
+async def create_topology(name: str, vport_index: int = 0) -> str:
+    """Create a new topology attached to a virtual port."""
+    try:
+        return await _run_blocking(client.create_topology, name, vport_index)
+    except Exception as e:
+        return f"ERROR creating topology: {e}"
+
+
+@mcp.tool()
+async def create_device_group(topology_name: str, name: str, multiplier: int = 1) -> str:
+    """Create a device group inside an existing topology."""
+    try:
+        topos = await _run_blocking(client.get_topologies)
+        href = None
+        for t in topos:
+            if t["name"] == topology_name:
+                href = t["href"]
+                break
+        if not href:
+            return f"Topology '{topology_name}' not found. Available: {[t['name'] for t in topos]}"
+        return await _run_blocking(client.create_device_group, href, name, multiplier)
+    except Exception as e:
+        return f"ERROR creating device group: {e}"
+
+
+# ===========================================================================
+# Protocol Tools
+# ===========================================================================
+
+@mcp.tool()
+async def start_all_protocols() -> str:
+    """Start all configured protocols."""
+    try:
+        return await _run_blocking(client.start_all_protocols)
+    except Exception as e:
+        return f"ERROR: {e}"
+
+
+@mcp.tool()
+async def stop_all_protocols() -> str:
+    """Stop all running protocols."""
+    try:
+        return await _run_blocking(client.stop_all_protocols)
+    except Exception as e:
+        return f"ERROR: {e}"
+
+
+@mcp.tool()
+async def start_protocol(protocol_name: str) -> str:
+    """Start a specific protocol (e.g. ipv4, bgpIpv4Peer, ospfv2)."""
+    try:
+        return await _run_blocking(client.start_protocol, protocol_name)
+    except Exception as e:
+        return f"ERROR: {e}"
+
+
+@mcp.tool()
+async def stop_protocol(protocol_name: str) -> str:
+    """Stop a specific protocol (e.g. ipv4, bgpIpv4Peer, ospfv2)."""
+    try:
+        return await _run_blocking(client.stop_protocol, protocol_name)
+    except Exception as e:
+        return f"ERROR: {e}"
+
+
+# ===========================================================================
+# Traffic Tools
+# ===========================================================================
+
+@mcp.tool()
+async def get_traffic_items() -> str:
+    """List all traffic items."""
+    try:
+        return _json(await _run_blocking(client.get_traffic_items))
+    except Exception as e:
+        return f"ERROR: {e}"
+
+
+@mcp.tool()
+async def create_traffic_item(
+    name: str,
+    traffic_type: str = "ipv4",
+    src_endpoint: str = "",
+    dst_endpoint: str = "",
+    rate_percent: float = 10.0,
+    frame_size: int = 512,
+) -> str:
+    """Create a new traffic item."""
+    try:
+        return await _run_blocking(
+            client.create_traffic_item,
+            name=name, traffic_type=traffic_type,
+            src_endpoint=src_endpoint, dst_endpoint=dst_endpoint,
+            rate_percent=rate_percent, frame_size=frame_size,
+        )
+    except Exception as e:
+        return f"ERROR: {e}"
+
+
+@mcp.tool()
+async def modify_traffic_item(
+    traffic_item_name: str,
+    rate_percent: Optional[float] = None,
+    frame_size: Optional[int] = None,
+) -> str:
+    """Modify an existing traffic item's rate and/or frame size."""
+    try:
+        return await _run_blocking(client.modify_traffic_item, traffic_item_name, rate_percent, frame_size)
+    except Exception as e:
+        return f"ERROR: {e}"
+
+
+@mcp.tool()
+async def apply_traffic() -> str:
+    """Apply/regenerate traffic config. Call before starting traffic after changes."""
+    try:
+        return await _run_blocking(client.apply_traffic)
+    except Exception as e:
+        return f"ERROR: {e}"
+
+
+@mcp.tool()
+async def start_traffic() -> str:
+    """Start sending traffic."""
+    try:
+        return await _run_blocking(client.start_traffic)
+    except Exception as e:
+        return f"ERROR: {e}"
+
+
+@mcp.tool()
+async def stop_traffic() -> str:
+    """Stop all running traffic."""
+    try:
+        return await _run_blocking(client.stop_traffic)
+    except Exception as e:
+        return f"ERROR: {e}"
+
+
+# ===========================================================================
+# Statistics Tools
+# ===========================================================================
+
+@mcp.tool()
+async def get_traffic_statistics(view_name: str = "Flow Statistics") -> str:
+    """Get traffic statistics from a statistics view."""
+    try:
+        return _json(await _run_blocking(client.get_traffic_statistics, view_name))
+    except Exception as e:
+        return f"ERROR: {e}"
+
+
+@mcp.tool()
+async def get_port_statistics() -> str:
+    """Get port-level statistics."""
+    try:
+        return _json(await _run_blocking(client.get_port_statistics))
+    except Exception as e:
+        return f"ERROR: {e}"
+
+
+# ===========================================================================
+# Entry Point
+# ===========================================================================
+
+if __name__ == "__main__":
+    transport = "stdio"
+    if "--transport" in sys.argv:
+        idx = sys.argv.index("--transport")
+        if idx + 1 < len(sys.argv):
+            transport = sys.argv[idx + 1]
+
+    logger.info("Starting IxNetwork MCP server (transport=%s)", transport)
+
+    if transport == "sse":
+        mcp.run(transport="sse", sse_params={"host": "0.0.0.0", "port": 8080})
+    else:
+        mcp.run(transport="stdio")
+#!/usr/bin/env python3
+"""
+IxNetwork MCP Server
+====================
+An MCP (Model Context Protocol) server that exposes IxNetwork operations
+as tools. Uses the Legacy IxNetwork Python API (IxNetwork.IxNet).
+
+Supports: session management, config loading, port assignment, traffic
+creation/control, protocol start/stop, topology management, and statistics.
+
+Usage:
+    python server.py                     # stdio transport (default)
+    python server.py --transport sse     # SSE transport on port 8080
+"""
+
+import json
+import logging
+import os
+import sys
+from typing import Optional
+
+from mcp.server.fastmcp import FastMCP
+
+from ixnet_client import IxNetClient
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+# Logging — redirect to file to avoid polluting stderr (MCP stdio transport
+# uses stdin/stdout; stray stderr output can confuse some MCP clients).
+# ---------------------------------------------------------------------------
+_log_file = os.path.join(os.path.dirname(__file__), "mcp_server.log")
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO"),
+    format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
+    filename=_log_file,
+    filemode="a",
+)
+logger = logging.getLogger("ixnetwork_mcp")
+
+# ---------------------------------------------------------------------------
+# MCP Server & shared client
+# ---------------------------------------------------------------------------
+mcp = FastMCP(
+    "ixnetwork",
+    instructions=(
+        "IxNetwork MCP Server — control Keysight IxNetwork traffic generators. "
+        "Connect first with 'connect_ixnetwork', then load configs, assign ports, "
+        "create traffic, and collect statistics."
+    ),
+)
+
+client = IxNetClient()
+
+
+# ── helpers ────────────────────────────────────────────────────────────────
+def _json(obj) -> str:
+    """Compact JSON serialization for tool responses."""
+    return json.dumps(obj, indent=2, default=str)
+
+
+# ===========================================================================
+# Session Management Tools
+# ===========================================================================
+
+@mcp.tool()
+def connect_ixnetwork(
+    host: Optional[str] = None,
+    port: Optional[int] = None,
+    version: Optional[str] = None,
+) -> str:
+    """
+    Connect to an IxNetwork API server.
+
+    Args:
+        host: IxNetwork API server IP (default: IX_NETWORK_HOST env or 10.255.75.170)
+        port: IxNetwork TCL port (default: IX_NETWORK_PORT env or 8009)
+        version: IxNetwork version string (default: IX_NETWORK_VERSION env or 9.00)
+    """
+    try:
+        return client.connect(host=host, port=port, version=version)
+    except Exception as e:
+        return f"ERROR connecting: {e}"
+
+
+@mcp.tool()
+def disconnect_ixnetwork() -> str:
+    """Disconnect from the current IxNetwork session."""
+    try:
+        return client.disconnect()
+    except Exception as e:
+        return f"ERROR disconnecting: {e}"
+
+
+@mcp.tool()
+def get_session_info() -> str:
+    """Get information about the current IxNetwork session (connection state, vports, topologies, traffic items)."""
+    try:
+        return _json(client.get_session_info())
+    except Exception as e:
+        return f"ERROR: {e}"
+
+
+# ===========================================================================
+# Config Management Tools
+# ===========================================================================
+
+@mcp.tool()
+def load_config(config_path: str) -> str:
+    """
+    Load an IxNetwork configuration file (.ixncfg).
+
+    Args:
+        config_path: Absolute path to the .ixncfg file on the IxNetwork API server or accessible filesystem.
+    """
+    try:
+        return client.load_config(config_path)
+    except Exception as e:
+        return f"ERROR loading config: {e}"
+
+
+@mcp.tool()
+def save_config(config_path: str) -> str:
+    """
+    Save the current IxNetwork configuration to a .ixncfg file.
+
+    Args:
+        config_path: Absolute path where the config file will be saved.
+    """
+    try:
+        return client.save_config(config_path)
+    except Exception as e:
+        return f"ERROR saving config: {e}"
+
+
+# ===========================================================================
+# Port Management Tools
+# ===========================================================================
+
+@mcp.tool()
+def assign_ports(
+    chassis_ip: str,
+    port_list: list[str],
+    force: bool = True,
+) -> str:
+    """
+    Assign physical Ixia chassis ports to virtual ports in the config.
+
+    Args:
+        chassis_ip: IP address of the Ixia chassis (e.g. "10.225.75.200")
+        port_list: List of port strings like ["7/8", "10/16"] (card/port format)
+        force: Force port ownership if already owned by another user (default True)
+    """
+    try:
+        return client.assign_ports(chassis_ip, port_list, force=force)
+    except Exception as e:
+        return f"ERROR assigning ports: {e}"
+
+
+@mcp.tool()
+def get_vports() -> str:
+    """List all virtual ports and their state (name, state, connection, assigned physical port)."""
+    try:
+        return _json(client.get_vports())
+    except Exception as e:
+        return f"ERROR: {e}"
+
+
+# ===========================================================================
+# Topology / Device Group Tools
+# ===========================================================================
+
+@mcp.tool()
+def get_topologies() -> str:
+    """List all topologies, their vports, and device groups."""
+    try:
+        return _json(client.get_topologies())
+    except Exception as e:
+        return f"ERROR: {e}"
+
+
+@mcp.tool()
+def create_topology(name: str, vport_index: int = 0) -> str:
+    """
+    Create a new topology attached to a virtual port.
+
+    Args:
+        name: Name for the new topology
+        vport_index: Index of the vport to attach (0-based, default 0)
+    """
+    try:
+        return client.create_topology(name, vport_index)
+    except Exception as e:
+        return f"ERROR creating topology: {e}"
+
+
+@mcp.tool()
+def create_device_group(
+    topology_name: str,
+    name: str,
+    multiplier: int = 1,
+) -> str:
+    """
+    Create a device group inside an existing topology.
+
+    Args:
+        topology_name: Name of the parent topology
+        name: Name for the new device group
+        multiplier: Number of simulated devices (default 1)
+    """
+    try:
+        # Resolve topology by name
+        topos = client.get_topologies()
+        href = None
+        for t in topos:
+            if t["name"] == topology_name:
+                href = t["href"]
+                break
+        if not href:
+            names = [t["name"] for t in topos]
+            return f"Topology '{topology_name}' not found. Available: {names}"
+        return client.create_device_group(href, name, multiplier)
+    except Exception as e:
+        return f"ERROR creating device group: {e}"
+
+
+# ===========================================================================
+# IPv4 Configuration Tools
+# ===========================================================================
+
+@mcp.tool()
+def configure_ipv4(
+    topology_name: str,
+    device_group_name: str,
+    ip_address: str,
+    gateway: str,
+    prefix: int = 24,
+) -> str:
+    """
+    Configure IPv4 address on a device group (adds ethernet + ipv4 stack).
+
+    Args:
+        topology_name: Name of the parent topology
+        device_group_name: Name of the device group to configure
+        ip_address: IPv4 address (e.g. "10.1.1.1")
+        gateway: Gateway IPv4 address (e.g. "10.1.1.2")
+        prefix: Subnet prefix length (default 24)
+    """
+    try:
+        topos = client.get_topologies()
+        dg_href = None
+        for t in topos:
+            if t["name"] == topology_name:
+                for dg in t["device_groups"]:
+                    if dg["name"] == device_group_name:
+                        dg_href = dg["href"]
+                        break
+                break
+        if not dg_href:
+            return (f"Device group '{device_group_name}' in topology '{topology_name}' not found. "
+                    f"Available topologies: {[t['name'] for t in topos]}")
+        return client.configure_ipv4(dg_href, ip_address, gateway, prefix)
+    except Exception as e:
+        return f"ERROR configuring IPv4: {e}"
+
+
+# ===========================================================================
+# Protocol Tools
+# ===========================================================================
+
+@mcp.tool()
+def start_all_protocols() -> str:
+    """Start all configured protocols on all topologies."""
+    try:
+        return client.start_all_protocols()
+    except Exception as e:
+        return f"ERROR starting protocols: {e}"
+
+
+@mcp.tool()
+def stop_all_protocols() -> str:
+    """Stop all running protocols on all topologies."""
+    try:
+        return client.stop_all_protocols()
+    except Exception as e:
+        return f"ERROR stopping protocols: {e}"
+
+
+@mcp.tool()
+def start_protocol(protocol_name: str) -> str:
+    """
+    Start a specific protocol on all device groups.
+
+    Args:
+        protocol_name: Protocol type to start (e.g. "ipv4", "ipv6", "bgpIpv4Peer", "ospfv2", "isis", "ldp")
+    """
+    try:
+        return client.start_protocol(protocol_name)
+    except Exception as e:
+        return f"ERROR starting protocol '{protocol_name}': {e}"
+
+
+@mcp.tool()
+def stop_protocol(protocol_name: str) -> str:
+    """
+    Stop a specific protocol on all device groups.
+
+    Args:
+        protocol_name: Protocol type to stop (e.g. "ipv4", "ipv6", "bgpIpv4Peer", "ospfv2", "isis", "ldp")
+    """
+    try:
+        return client.stop_protocol(protocol_name)
+    except Exception as e:
+        return f"ERROR stopping protocol '{protocol_name}': {e}"
+
+
+# ===========================================================================
+# Traffic Tools
+# ===========================================================================
+
+@mcp.tool()
+def get_traffic_items() -> str:
+    """List all traffic items (name, state, type)."""
+    try:
+        return _json(client.get_traffic_items())
+    except Exception as e:
+        return f"ERROR: {e}"
+
+
+@mcp.tool()
+def create_traffic_item(
+    name: str,
+    traffic_type: str = "ipv4",
+    src_endpoint: str = "",
+    dst_endpoint: str = "",
+    rate_percent: float = 10.0,
+    frame_size: int = 512,
+) -> str:
+    """
+    Create a new traffic item.
+
+    Args:
+        name: Traffic item name
+        traffic_type: Traffic type — "ipv4", "ipv6", "ethernetVlan", "raw" (default "ipv4")
+        src_endpoint: Source endpoint href (topology or device-group href). Leave empty to set later.
+        dst_endpoint: Destination endpoint href. Leave empty to set later.
+        rate_percent: Line rate percentage (default 10.0)
+        frame_size: Frame size in bytes (default 512)
+    """
+    try:
+        return client.create_traffic_item(
+            name=name,
+            traffic_type=traffic_type,
+            src_endpoint=src_endpoint,
+            dst_endpoint=dst_endpoint,
+            rate_percent=rate_percent,
+            frame_size=frame_size,
+        )
+    except Exception as e:
+        return f"ERROR creating traffic item: {e}"
+
+
+@mcp.tool()
+def modify_traffic_item(
+    traffic_item_name: str,
+    rate_percent: Optional[float] = None,
+    frame_size: Optional[int] = None,
+) -> str:
+    """
+    Modify an existing traffic item's rate and/or frame size.
+
+    Args:
+        traffic_item_name: Name of the traffic item to modify
+        rate_percent: New line rate percentage (None = keep current)
+        frame_size: New frame size in bytes (None = keep current)
+    """
+    try:
+        return client.modify_traffic_item(
+            traffic_item_name=traffic_item_name,
+            rate_percent=rate_percent,
+            frame_size=frame_size,
+        )
+    except Exception as e:
+        return f"ERROR modifying traffic item: {e}"
+
+
+@mcp.tool()
+def apply_traffic() -> str:
+    """Apply/regenerate traffic configuration. Must be called after creating or modifying traffic items and before starting traffic."""
+    try:
+        return client.apply_traffic()
+    except Exception as e:
+        return f"ERROR applying traffic: {e}"
+
+
+@mcp.tool()
+def start_traffic() -> str:
+    """Start sending traffic on all traffic items. Call apply_traffic() first if you made changes."""
+    try:
+        return client.start_traffic()
+    except Exception as e:
+        return f"ERROR starting traffic: {e}"
+
+
+@mcp.tool()
+def stop_traffic() -> str:
+    """Stop all running traffic."""
+    try:
+        return client.stop_traffic()
+    except Exception as e:
+        return f"ERROR stopping traffic: {e}"
+
+
+# ===========================================================================
+# Statistics Tools
+# ===========================================================================
+
+@mcp.tool()
+def get_traffic_statistics(view_name: str = "Flow Statistics") -> str:
+    """
+    Get traffic statistics from a named statistics view.
+
+    Args:
+        view_name: Statistics view name (default "Flow Statistics").
+                   Common views: "Flow Statistics", "Traffic Item Statistics",
+                   "Port Statistics", "Global Protocol Statistics"
+    """
+    try:
+        return _json(client.get_traffic_statistics(view_name))
+    except Exception as e:
+        return f"ERROR getting statistics: {e}"
+
+
+@mcp.tool()
+def get_port_statistics() -> str:
+    """Get port-level statistics (Tx/Rx frames, rate, errors, etc.)."""
+    try:
+        return _json(client.get_port_statistics())
+    except Exception as e:
+        return f"ERROR getting port statistics: {e}"
+
+
+# ===========================================================================
+# Entry Point
+# ===========================================================================
+
+def main():
+    transport = "stdio"
+    if "--transport" in sys.argv:
+        idx = sys.argv.index("--transport")
+        if idx + 1 < len(sys.argv):
+            transport = sys.argv[idx + 1]
+
+    # For stdio transport, redirect stderr to the log file so stray output
+    # doesn't break the JSON-RPC channel.
+    if transport != "sse":
+        sys.stderr = open(_log_file, "a")
+
+    logger.info("Starting IxNetwork MCP server (transport=%s)", transport)
+
+    if transport == "sse":
+        mcp.run(transport="sse", sse_params={"host": "0.0.0.0", "port": 8080})
+    else:
+        mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,852 @@
+"""
+IxNetwork Legacy API client wrapper.
+Wraps IxNetwork.IxNet() with session management and helper methods.
+"""
+
+import os
+import logging
+import socket
+from typing import Optional
+
+logger = logging.getLogger("ixnetwork_mcp")
+
+_API_TIMEOUT = int(os.getenv("IX_NETWORK_TIMEOUT", "30"))
+
+
+class IxNetClient:
+
+    def __init__(self):
+        self._ixnet = None
+        self._connected = False
+        self._server_host: Optional[str] = None
+        self._server_port: Optional[int] = None
+        self._version: Optional[str] = None
+
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
+    @property
+    def ixnet(self):
+        if self._ixnet is None:
+            raise RuntimeError("Not connected to IxNetwork. Call connect() first.")
+        return self._ixnet
+
+    def connect(self, host=None, port=None, version=None) -> str:
+        import IxNetwork
+
+        host = host or os.getenv("IX_NETWORK_HOST", "10.255.75.170")
+        port = port or int(os.getenv("IX_NETWORK_PORT", "8009"))
+        version = version or os.getenv("IX_NETWORK_VERSION", "9.00")
+
+        if self._connected:
+            return f"Already connected to {self._server_host}:{self._server_port}"
+
+        old_timeout = socket.getdefaulttimeout()
+        socket.setdefaulttimeout(_API_TIMEOUT)
+        try:
+            self._ixnet = IxNetwork.IxNet()
+            self._ixnet.connect(host, "-port", str(port), "-version", version)
+        except Exception:
+            socket.setdefaulttimeout(old_timeout)
+            raise
+        socket.setdefaulttimeout(old_timeout)
+        self._connected = True
+        self._server_host = host
+        self._server_port = port
+        self._version = version
+        logger.info("Connected to IxNetwork at %s:%s (version %s)", host, port, version)
+        return f"Connected to IxNetwork at {host}:{port} (version {version})"
+
+    def disconnect(self) -> str:
+        if not self._connected:
+            return "Not connected."
+        try:
+            self._ixnet.disconnect()
+        except Exception as e:
+            logger.warning("Error during disconnect: %s", e)
+        self._connected = False
+        self._ixnet = None
+        info = f"Disconnected from {self._server_host}:{self._server_port}"
+        self._server_host = None
+        self._server_port = None
+        return info
+
+    def get_root(self) -> str:
+        return self.ixnet.getRoot()
+
+    def load_config(self, config_path: str) -> str:
+        ix = self.ixnet
+        ix.execute("loadConfig", ix.readFrom(config_path))
+        return f"Loaded config: {config_path}"
+
+    def save_config(self, config_path: str) -> str:
+        ix = self.ixnet
+        ix.execute("saveConfig", ix.writeTo(config_path))
+        return f"Saved config to: {config_path}"
+
+    def assign_ports(self, chassis_ip, port_list, force=True) -> str:
+        ix = self.ixnet
+        root = ix.getRoot()
+        vports = ix.getList(root, "vport")
+
+        while len(vports) < len(port_list):
+            ix.add(root, "vport")
+            ix.commit()
+            vports = ix.getList(root, "vport")
+
+        chassis_ports = []
+        for p in port_list:
+            parts = p.strip().split("/")
+            if len(parts) == 2:
+                card, port = parts
+                chassis_ports.append([chassis_ip, card, port])
+            elif len(parts) == 3:
+                _, card, port = parts
+                chassis_ports.append([chassis_ip, card, port])
+            else:
+                return f"Invalid port format: {p}. Use 'card/port' or 'slot/card/port'."
+
+        target_vports = vports[: len(chassis_ports)]
+        ix.execute("assignPorts", chassis_ports, [], target_vports, force)
+        assigned = ", ".join(port_list)
+        return f"Assigned ports [{assigned}] from chassis {chassis_ip} to {len(target_vports)} vport(s)"
+
+    def start_all_protocols(self) -> str:
+        self.ixnet.execute("startAllProtocols")
+        return "Started all protocols"
+
+    def stop_all_protocols(self) -> str:
+        self.ixnet.execute("stopAllProtocols")
+        return "Stopped all protocols"
+
+    def start_protocol(self, protocol_name: str) -> str:
+        ix = self.ixnet
+        root = ix.getRoot()
+        started = 0
+        for topo in ix.getList(root, "topology"):
+            for dg in ix.getList(topo, "deviceGroup"):
+                for proto in ix.getList(dg, "ethernet"):
+                    for child in ix.getList(proto, protocol_name):
+                        ix.execute("start", child)
+                        started += 1
+        return f"Started {started} {protocol_name} protocol instance(s)"
+
+    def stop_protocol(self, protocol_name: str) -> str:
+        ix = self.ixnet
+        root = ix.getRoot()
+        stopped = 0
+        for topo in ix.getList(root, "topology"):
+            for dg in ix.getList(topo, "deviceGroup"):
+                for proto in ix.getList(dg, "ethernet"):
+                    for child in ix.getList(proto, protocol_name):
+                        ix.execute("stop", child)
+                        stopped += 1
+        return f"Stopped {stopped} {protocol_name} protocol instance(s)"
+
+    def get_topologies(self) -> list[dict]:
+        ix = self.ixnet
+        root = ix.getRoot()
+        result = []
+        for topo in ix.getList(root, "topology"):
+            try:
+                name = ix.getAttribute(topo, "-name")
+                vports = ix.getAttribute(topo, "-vports")
+            except Exception:
+                continue
+            dgs = []
+            for dg in ix.getList(topo, "deviceGroup"):
+                try:
+                    dg_name = ix.getAttribute(dg, "-name")
+                except Exception:
+                    dg_name = "?"
+                dgs.append({"href": dg, "name": dg_name})
+            result.append({"href": topo, "name": name, "vports": vports, "device_groups": dgs})
+        return result
+
+    def create_topology(self, name: str, vport_index: int = 0) -> str:
+        ix = self.ixnet
+        root = ix.getRoot()
+        vports = ix.getList(root, "vport")
+        if vport_index >= len(vports):
+            return f"vport index {vport_index} out of range (have {len(vports)} vports)"
+        ix.add(root, "topology", "-name", name, "-vports", vports[vport_index])
+        ix.commit()
+        new_topo = ix.getList(root, "topology")[-1]
+        return f"Created topology '{name}' -> {new_topo}"
+
+    def create_device_group(self, topology_href, name, multiplier=1) -> str:
+        ix = self.ixnet
+        ix.add(topology_href, "deviceGroup", "-name", name, "-multiplier", str(multiplier))
+        ix.commit()
+        new_dg = ix.getList(topology_href, "deviceGroup")[-1]
+        return f"Created device group '{name}' (multiplier={multiplier}) -> {new_dg}"
+
+    def get_traffic_items(self) -> list[dict]:
+        ix = self.ixnet
+        traffic = ix.getRoot() + "traffic"
+        result = []
+        for item in ix.getList(traffic, "trafficItem"):
+            result.append({
+                "href": item,
+                "name": ix.getAttribute(item, "-name"),
+                "state": ix.getAttribute(item, "-state"),
+                "type": ix.getAttribute(item, "-trafficType"),
+            })
+        return result
+
+    def create_traffic_item(self, name, traffic_type="ipv4", src_endpoint="",
+                            dst_endpoint="", rate_percent=10.0, frame_size=512) -> str:
+        ix = self.ixnet
+        traffic = ix.getRoot() + "traffic"
+        ix.add(traffic, "trafficItem", "-name", name, "-trafficType", traffic_type)
+        ix.commit()
+        new_item = ix.getList(traffic, "trafficItem")[-1]
+
+        if src_endpoint and dst_endpoint:
+            endpoint_set = ix.add(new_item, "endpointSet")
+            ix.setMultiAttribute(endpoint_set, "-sources", [src_endpoint], "-destinations", [dst_endpoint])
+            ix.commit()
+
+        for ce in ix.getList(new_item, "configElement"):
+            ix.setMultiAttribute(ce + "/frameRate", "-type", "percentLineRate", "-rate", str(rate_percent))
+            ix.setMultiAttribute(ce + "/frameSize", "-type", "fixed", "-fixedSize", str(frame_size))
+            ix.commit()
+
+        return f"Created traffic item '{name}' (type={traffic_type}, rate={rate_percent}%, frame_size={frame_size})"
+
+    def modify_traffic_item(self, traffic_item_name, rate_percent=None, frame_size=None) -> str:
+        ix = self.ixnet
+        traffic = ix.getRoot() + "traffic"
+        items = ix.getList(traffic, "trafficItem")
+        target = None
+        for item in items:
+            if ix.getAttribute(item, "-name") == traffic_item_name:
+                target = item
+                break
+        if not target:
+            available = [ix.getAttribute(i, "-name") for i in items]
+            return f"Traffic item '{traffic_item_name}' not found. Available: {available}"
+
+        changes = []
+        for ce in ix.getList(target, "configElement"):
+            if rate_percent is not None:
+                ix.setMultiAttribute(ce + "/frameRate", "-rate", str(rate_percent))
+                changes.append(f"rate={rate_percent}%")
+            if frame_size is not None:
+                ix.setMultiAttribute(ce + "/frameSize", "-fixedSize", str(frame_size))
+                changes.append(f"frame_size={frame_size}")
+            ix.commit()
+        return f"Modified '{traffic_item_name}': {', '.join(changes)}"
+
+    def start_traffic(self) -> str:
+        ix = self.ixnet
+        ix.execute("start", ix.getRoot() + "traffic")
+        return "Traffic started"
+
+    def stop_traffic(self) -> str:
+        ix = self.ixnet
+        ix.execute("stop", ix.getRoot() + "traffic")
+        return "Traffic stopped"
+
+    def apply_traffic(self) -> str:
+        ix = self.ixnet
+        traffic = ix.getRoot() + "traffic"
+        for item in ix.getList(traffic, "trafficItem"):
+            try:
+                ix.execute("generate", item)
+            except Exception:
+                pass
+        ix.execute("apply", traffic)
+        return "Traffic applied/regenerated"
+
+    def get_traffic_statistics(self, view_name="Flow Statistics") -> list[dict]:
+        ix = self.ixnet
+        views = ix.getList(ix.getRoot() + "statistics", "view")
+        target_view = None
+        for view in views:
+            if ix.getAttribute(view, "-caption") == view_name:
+                target_view = view
+                break
+        if not target_view:
+            available = [ix.getAttribute(v, "-caption") for v in views]
+            return [{"error": f"View '{view_name}' not found. Available: {available}"}]
+
+        ix.setAttribute(target_view, "-enabled", "true")
+        ix.commit()
+
+        page = target_view + "/page"
+        columns = ix.getAttribute(page, "-columnCaptions")
+        result = []
+        for row in ix.getList(page, "row"):
+            row_data = {}
+            for i, cell in enumerate(ix.getList(row, "cell")):
+                if i < len(columns):
+                    row_data[columns[i]] = ix.getAttribute(cell, "-statValue")
+            result.append(row_data)
+        return result
+
+    def get_port_statistics(self) -> list[dict]:
+        return self.get_traffic_statistics(view_name="Port Statistics")
+
+    def configure_ipv4(self, device_group_href: str, ip_address: str, gateway: str,
+                        prefix: int = 24) -> str:
+        """Configure IPv4 on a device group (adds ethernet + ipv4 stack)."""
+        ix = self.ixnet
+        # Get or create ethernet under device group
+        eth_list = ix.getList(device_group_href, "ethernet")
+        if not eth_list:
+            ix.add(device_group_href, "ethernet")
+            ix.commit()
+            eth_list = ix.getList(device_group_href, "ethernet")
+        eth = eth_list[0]
+
+        # Get or create ipv4 under ethernet
+        ipv4_list = ix.getList(eth, "ipv4")
+        if not ipv4_list:
+            ix.add(eth, "ipv4")
+            ix.commit()
+            ipv4_list = ix.getList(eth, "ipv4")
+        ipv4 = ipv4_list[0]
+
+        # Set IP address
+        addr_mv = ix.getAttribute(ipv4, "-address")
+        ix.setAttribute(addr_mv + "/singleValue", "-value", ip_address)
+
+        # Set gateway
+        gw_mv = ix.getAttribute(ipv4, "-gatewayIp")
+        ix.setAttribute(gw_mv + "/singleValue", "-value", gateway)
+
+        # Set prefix length
+        prefix_mv = ix.getAttribute(ipv4, "-prefix")
+        ix.setAttribute(prefix_mv + "/singleValue", "-value", str(prefix))
+
+        ix.commit()
+        return (f"Configured IPv4 on {device_group_href}: "
+                f"ip={ip_address}, gateway={gateway}, prefix={prefix}")
+
+    def get_vports(self) -> list[dict]:
+        ix = self.ixnet
+        root = ix.getRoot()
+        result = []
+        for vp in ix.getList(root, "vport"):
+            try:
+                result.append({
+                    "href": vp,
+                    "name": ix.getAttribute(vp, "-name"),
+                    "state": ix.getAttribute(vp, "-state"),
+                    "assigned_to": ix.getAttribute(vp, "-assignedTo"),
+                })
+            except Exception:
+                result.append({"href": vp, "name": "?", "state": "error", "assigned_to": ""})
+        return result
+
+    def get_session_info(self) -> dict:
+        if not self._connected:
+            return {"connected": False}
+        ix = self.ixnet
+        root = ix.getRoot()
+        return {
+            "connected": True,
+            "server": f"{self._server_host}:{self._server_port}",
+            "version": self._version,
+            "vport_count": len(ix.getList(root, "vport")),
+            "topology_count": len(ix.getList(root, "topology")),
+            "traffic_item_count": len(ix.getList(root + "traffic", "trafficItem")),
+        }
+"""
+IxNetwork Legacy API client wrapper.
+Wraps IxNetwork.IxNet() with session management and helper methods.
+"""
+
+import os
+import logging
+import socket
+from typing import Optional
+
+logger = logging.getLogger("ixnetwork_mcp")
+
+# Default TCP timeout for IxNetwork API calls (seconds)
+_API_TIMEOUT = int(os.getenv("IX_NETWORK_TIMEOUT", "30"))
+
+
+class IxNetClient:
+    """Manages a single IxNetwork session using the Legacy Python API."""
+
+    def __init__(self):
+        self._ixnet = None
+        self._connected = False
+        self._server_host: Optional[str] = None
+        self._server_port: Optional[int] = None
+        self._version: Optional[str] = None
+
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
+    @property
+    def ixnet(self):
+        if self._ixnet is None:
+            raise RuntimeError("Not connected to IxNetwork. Call connect() first.")
+        return self._ixnet
+
+    def connect(
+        self,
+        host: Optional[str] = None,
+        port: Optional[int] = None,
+        version: Optional[str] = None,
+    ) -> str:
+        """Connect to IxNetwork API server."""
+        import IxNetwork
+
+        host = host or os.getenv("IX_NETWORK_HOST", "10.255.75.170")
+        port = port or int(os.getenv("IX_NETWORK_PORT", "8009"))
+        version = version or os.getenv("IX_NETWORK_VERSION", "9.00")
+
+        if self._connected:
+            return f"Already connected to {self._server_host}:{self._server_port}"
+
+        # Set a global socket timeout to prevent hangs on high-latency links
+        old_timeout = socket.getdefaulttimeout()
+        socket.setdefaulttimeout(_API_TIMEOUT)
+        try:
+            self._ixnet = IxNetwork.IxNet()
+            self._ixnet.connect(host, "-port", str(port), "-version", version)
+        except Exception:
+            socket.setdefaulttimeout(old_timeout)
+            raise
+        socket.setdefaulttimeout(old_timeout)
+        self._connected = True
+        self._server_host = host
+        self._server_port = port
+        self._version = version
+
+        logger.info("Connected to IxNetwork at %s:%s (version %s)", host, port, version)
+        return f"Connected to IxNetwork at {host}:{port} (version {version})"
+
+    def disconnect(self) -> str:
+        """Disconnect from IxNetwork API server."""
+        if not self._connected:
+            return "Not connected."
+        try:
+            self._ixnet.disconnect()
+        except Exception as e:
+            logger.warning("Error during disconnect: %s", e)
+        self._connected = False
+        self._ixnet = None
+        info = f"Disconnected from {self._server_host}:{self._server_port}"
+        self._server_host = None
+        self._server_port = None
+        return info
+
+    def get_root(self) -> str:
+        return self.ixnet.getRoot()
+
+    def load_config(self, config_path: str) -> str:
+        """Load an .ixncfg config file."""
+        ix = self.ixnet
+        ix.execute("loadConfig", ix.readFrom(config_path))
+        return f"Loaded config: {config_path}"
+
+    def save_config(self, config_path: str) -> str:
+        """Save current config to .ixncfg file."""
+        ix = self.ixnet
+        ix.execute("saveConfig", ix.writeTo(config_path))
+        return f"Saved config to: {config_path}"
+
+    def assign_ports(
+        self,
+        chassis_ip: str,
+        port_list: list[str],
+        force: bool = True,
+    ) -> str:
+        """
+        Assign physical chassis ports to virtual ports.
+        port_list: e.g. ['1/7/8', '1/10/16'] (card/port or chassis_id/card/port)
+        """
+        ix = self.ixnet
+        root = ix.getRoot()
+        vports = ix.getList(root, "vport")
+
+        # Auto-create vports if none exist or not enough
+        while len(vports) < len(port_list):
+            ix.add(root, "vport")
+            ix.commit()
+            vports = ix.getList(root, "vport")
+
+        chassis_ports = []
+        for p in port_list:
+            parts = p.strip().split("/")
+            if len(parts) == 2:
+                card, port = parts
+                chassis_ports.append([chassis_ip, card, port])
+            elif len(parts) == 3:
+                # chassis_id/card/port — ignore chassis_id, use chassis_ip
+                _, card, port = parts
+                chassis_ports.append([chassis_ip, card, port])
+            else:
+                return f"Invalid port format: {p}. Use 'card/port' or 'slot/card/port'."
+
+        target_vports = vports[: len(chassis_ports)]
+
+        ix.execute(
+            "assignPorts",
+            chassis_ports,
+            [],
+            target_vports,
+            force,
+        )
+        assigned = ", ".join(port_list)
+        return f"Assigned ports [{assigned}] from chassis {chassis_ip} to {len(target_vports)} vport(s)"
+
+    def start_all_protocols(self) -> str:
+        ix = self.ixnet
+        ix.execute("startAllProtocols")
+        return "Started all protocols"
+
+    def stop_all_protocols(self) -> str:
+        ix = self.ixnet
+        ix.execute("stopAllProtocols")
+        return "Stopped all protocols"
+
+    def start_protocol(self, protocol_name: str) -> str:
+        """Start a specific protocol stack on all topologies."""
+        ix = self.ixnet
+        root = ix.getRoot()
+        topologies = ix.getList(root, "topology")
+        started = 0
+        for topo in topologies:
+            device_groups = ix.getList(topo, "deviceGroup")
+            for dg in device_groups:
+                protos = ix.getList(dg, "ethernet")
+                for proto in protos:
+                    children = ix.getList(proto, protocol_name)
+                    for child in children:
+                        ix.execute("start", child)
+                        started += 1
+        return f"Started {started} {protocol_name} protocol instance(s)"
+
+    def stop_protocol(self, protocol_name: str) -> str:
+        """Stop a specific protocol stack on all topologies."""
+        ix = self.ixnet
+        root = ix.getRoot()
+        topologies = ix.getList(root, "topology")
+        stopped = 0
+        for topo in topologies:
+            device_groups = ix.getList(topo, "deviceGroup")
+            for dg in device_groups:
+                protos = ix.getList(dg, "ethernet")
+                for proto in protos:
+                    children = ix.getList(proto, protocol_name)
+                    for child in children:
+                        ix.execute("stop", child)
+                        stopped += 1
+        return f"Stopped {stopped} {protocol_name} protocol instance(s)"
+
+    def get_topologies(self) -> list[dict]:
+        """List all topologies and their device groups."""
+        ix = self.ixnet
+        root = ix.getRoot()
+        topologies = ix.getList(root, "topology")
+        if not topologies:
+            return []
+        result = []
+        for topo in topologies:
+            try:
+                name = ix.getAttribute(topo, "-name")
+                vports = ix.getAttribute(topo, "-vports")
+            except Exception as e:
+                logger.warning("Failed to get topology attrs for %s: %s", topo, e)
+                continue
+            # Only fetch device group names (skip multiplier to save a round trip per DG)
+            dgs = ix.getList(topo, "deviceGroup")
+            dg_info = []
+            for dg in dgs:
+                try:
+                    dg_name = ix.getAttribute(dg, "-name")
+                except Exception:
+                    dg_name = "?"
+                dg_info.append({"href": dg, "name": dg_name})
+            result.append({
+                "href": topo,
+                "name": name,
+                "vports": vports,
+                "device_groups": dg_info,
+            })
+        return result
+
+    def create_topology(self, name: str, vport_index: int = 0) -> str:
+        """Create a new topology and attach it to a vport."""
+        ix = self.ixnet
+        root = ix.getRoot()
+        vports = ix.getList(root, "vport")
+        if vport_index >= len(vports):
+            return f"vport index {vport_index} out of range (have {len(vports)} vports)"
+
+        ix.add(root, "topology", "-name", name, "-vports", vports[vport_index])
+        ix.commit()
+        topologies = ix.getList(root, "topology")
+        new_topo = topologies[-1]
+        return f"Created topology '{name}' -> {new_topo}"
+
+    def create_device_group(self, topology_href: str, name: str, multiplier: int = 1) -> str:
+        """Create a device group inside a topology."""
+        ix = self.ixnet
+        ix.add(topology_href, "deviceGroup", "-name", name, "-multiplier", str(multiplier))
+        ix.commit()
+        dgs = ix.getList(topology_href, "deviceGroup")
+        new_dg = dgs[-1]
+        return f"Created device group '{name}' (multiplier={multiplier}) -> {new_dg}"
+
+    def get_traffic_items(self) -> list[dict]:
+        """List all traffic items."""
+        ix = self.ixnet
+        root = ix.getRoot()
+        traffic = root + "traffic"
+        items = ix.getList(traffic, "trafficItem")
+        result = []
+        for item in items:
+            name = ix.getAttribute(item, "-name")
+            state = ix.getAttribute(item, "-state")
+            traffic_type = ix.getAttribute(item, "-trafficType")
+            result.append({
+                "href": item,
+                "name": name,
+                "state": state,
+                "type": traffic_type,
+            })
+        return result
+
+    def create_traffic_item(
+        self,
+        name: str,
+        traffic_type: str = "ipv4",
+        src_endpoint: str = "",
+        dst_endpoint: str = "",
+        rate_percent: float = 10.0,
+        frame_size: int = 512,
+    ) -> str:
+        """Create a new traffic item."""
+        ix = self.ixnet
+        root = ix.getRoot()
+        traffic = root + "traffic"
+
+        ix.add(traffic, "trafficItem", "-name", name, "-trafficType", traffic_type)
+        ix.commit()
+
+        items = ix.getList(traffic, "trafficItem")
+        new_item = items[-1]
+
+        if src_endpoint and dst_endpoint:
+            endpoint_set = ix.add(new_item, "endpointSet")
+            ix.setMultiAttribute(
+                endpoint_set,
+                "-sources", [src_endpoint],
+                "-destinations", [dst_endpoint],
+            )
+            ix.commit()
+
+        # Configure rate and frame size on config elements
+        config_elements = ix.getList(new_item, "configElement")
+        for ce in config_elements:
+            # Frame rate
+            frame_rate = ce + "/frameRate"
+            ix.setMultiAttribute(
+                frame_rate,
+                "-type", "percentLineRate",
+                "-rate", str(rate_percent),
+            )
+            # Frame size
+            frame_size_obj = ce + "/frameSize"
+            ix.setMultiAttribute(
+                frame_size_obj,
+                "-type", "fixed",
+                "-fixedSize", str(frame_size),
+            )
+            ix.commit()
+
+        return f"Created traffic item '{name}' (type={traffic_type}, rate={rate_percent}%, frame_size={frame_size})"
+
+    def modify_traffic_item(
+        self,
+        traffic_item_name: str,
+        rate_percent: Optional[float] = None,
+        frame_size: Optional[int] = None,
+    ) -> str:
+        """Modify an existing traffic item's rate or frame size."""
+        ix = self.ixnet
+        root = ix.getRoot()
+        traffic = root + "traffic"
+        items = ix.getList(traffic, "trafficItem")
+
+        target = None
+        for item in items:
+            if ix.getAttribute(item, "-name") == traffic_item_name:
+                target = item
+                break
+
+        if not target:
+            available = [ix.getAttribute(i, "-name") for i in items]
+            return f"Traffic item '{traffic_item_name}' not found. Available: {available}"
+
+        config_elements = ix.getList(target, "configElement")
+        changes = []
+        for ce in config_elements:
+            if rate_percent is not None:
+                frame_rate = ce + "/frameRate"
+                ix.setMultiAttribute(frame_rate, "-rate", str(rate_percent))
+                changes.append(f"rate={rate_percent}%")
+            if frame_size is not None:
+                frame_size_obj = ce + "/frameSize"
+                ix.setMultiAttribute(frame_size_obj, "-fixedSize", str(frame_size))
+                changes.append(f"frame_size={frame_size}")
+            ix.commit()
+
+        return f"Modified '{traffic_item_name}': {', '.join(changes)}"
+
+    def start_traffic(self) -> str:
+        ix = self.ixnet
+        root = ix.getRoot()
+        traffic = root + "traffic"
+        ix.execute("start", traffic)
+        return "Traffic started"
+
+    def stop_traffic(self) -> str:
+        ix = self.ixnet
+        root = ix.getRoot()
+        traffic = root + "traffic"
+        ix.execute("stop", traffic)
+        return "Traffic stopped"
+
+    def apply_traffic(self) -> str:
+        """Generate and apply traffic (required before starting after changes)."""
+        ix = self.ixnet
+        root = ix.getRoot()
+        traffic = root + "traffic"
+        for item in ix.getList(traffic, "trafficItem"):
+            try:
+                ix.execute("generate", item)
+            except Exception:
+                pass
+        ix.execute("apply", traffic)
+        return "Traffic applied/regenerated"
+
+    def get_traffic_statistics(self, view_name: str = "Flow Statistics") -> list[dict]:
+        """Get traffic statistics from a statistics view."""
+        ix = self.ixnet
+        root = ix.getRoot()
+        stats = root + "statistics"
+        views = ix.getList(stats, "view")
+
+        target_view = None
+        for view in views:
+            caption = ix.getAttribute(view, "-caption")
+            if caption == view_name:
+                target_view = view
+                break
+
+        if not target_view:
+            available = [ix.getAttribute(v, "-caption") for v in views]
+            return [{"error": f"View '{view_name}' not found. Available: {available}"}]
+
+        # Enable the view
+        ix.setAttribute(target_view, "-enabled", "true")
+        ix.commit()
+
+        page = target_view + "/page"
+        rows = ix.getList(page, "row")
+        columns = ix.getAttribute(page, "-columnCaptions")
+
+        result = []
+        for row in rows:
+            cells = ix.getList(row, "cell")
+            row_data = {}
+            for i, cell in enumerate(cells):
+                if i < len(columns):
+                    value = ix.getAttribute(cell, "-statValue")
+                    row_data[columns[i]] = value
+            result.append(row_data)
+
+        return result
+
+    def get_port_statistics(self) -> list[dict]:
+        """Get port statistics."""
+        return self.get_traffic_statistics(view_name="Port Statistics")
+
+    def configure_ipv4(self, device_group_href: str, ip_address: str, gateway: str,
+                        prefix: int = 24) -> str:
+        """Configure IPv4 on a device group (adds ethernet + ipv4 stack)."""
+        ix = self.ixnet
+        eth_list = ix.getList(device_group_href, "ethernet")
+        if not eth_list:
+            ix.add(device_group_href, "ethernet")
+            ix.commit()
+            eth_list = ix.getList(device_group_href, "ethernet")
+        eth = eth_list[0]
+
+        ipv4_list = ix.getList(eth, "ipv4")
+        if not ipv4_list:
+            ix.add(eth, "ipv4")
+            ix.commit()
+            ipv4_list = ix.getList(eth, "ipv4")
+        ipv4 = ipv4_list[0]
+
+        addr_mv = ix.getAttribute(ipv4, "-address")
+        ix.setAttribute(addr_mv + "/singleValue", "-value", ip_address)
+
+        gw_mv = ix.getAttribute(ipv4, "-gatewayIp")
+        ix.setAttribute(gw_mv + "/singleValue", "-value", gateway)
+
+        prefix_mv = ix.getAttribute(ipv4, "-prefix")
+        ix.setAttribute(prefix_mv + "/singleValue", "-value", str(prefix))
+
+        ix.commit()
+        return (f"Configured IPv4 on {device_group_href}: "
+                f"ip={ip_address}, gateway={gateway}, prefix={prefix}")
+
+    def get_vports(self) -> list[dict]:
+        """List virtual ports and their state."""
+        ix = self.ixnet
+        root = ix.getRoot()
+        vports = ix.getList(root, "vport")
+        if not vports:
+            return []
+        # Batch: fetch all attributes in fewer calls using getMultiAttribute when possible
+        result = []
+        for vp in vports:
+            try:
+                name = ix.getAttribute(vp, "-name")
+                state = ix.getAttribute(vp, "-state")
+                assigned_to = ix.getAttribute(vp, "-assignedTo")
+            except Exception as e:
+                logger.warning("Failed to get vport attrs for %s: %s", vp, e)
+                result.append({"href": vp, "name": "?", "state": "error", "assigned_to": ""})
+                continue
+            result.append({
+                "href": vp,
+                "name": name,
+                "state": state,
+                "assigned_to": assigned_to,
+            })
+        return result
+
+    def get_session_info(self) -> dict:
+        """Get current session info."""
+        if not self._connected:
+            return {"connected": False}
+
+        ix = self.ixnet
+        root = ix.getRoot()
+        vports = ix.getList(root, "vport")
+        topologies = ix.getList(root, "topology")
+        traffic = root + "traffic"
+        traffic_items = ix.getList(traffic, "trafficItem")
+
+        return {
+            "connected": True,
+            "server": f"{self._server_host}:{self._server_port}",
+            "version": self._version,
+            "vport_count": len(vports),
+            "topology_count": len(topologies),
+            "traffic_item_count": len(traffic_items),
+        }
