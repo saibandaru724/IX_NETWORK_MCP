@@ -1,0 +1,10 @@
+{
+    "servers": {
+        "ixnetwork": {
+            "type": "stdio",
+            "command": "/auto/PI_NX_DT/csgaci/mcp-servers/ixnetwork_mcp.mcp",
+            "args": []
+        }
+
+    }
+}
